@@ -234,6 +234,7 @@ final class EngineRig {
         refused.sbc.registerReply = 403
         refused.ready()
         #expect(refused.names == ["unreachable(register_failed)"])
+        #expect(refused.minting.requests.count == 1, "a first registration refused: nothing of this call's ended that credential")
 
         // Prepared, with no dial out to decide: the registration's own deadline.
         let prepared = EngineRig()
@@ -314,8 +315,10 @@ final class EngineRig {
         rig.clock.advance(0.6)
         #expect(rig.sockets.sip.count == 2)
         rig.openSip()
-        rig.clock.advance(0.4)
-        #expect(rig.names == ["ready"], "the second dial gets its own half second")
+        rig.clock.advance(0.6)
+        #expect(rig.names == ["ready"], "after a slow answer the second dial waits answerAfterSlowAnswer, not another half second")
+        rig.clock.advance(DialRules.answerAfterSlowAnswer - 0.7)
+        #expect(rig.names == ["ready"])
         rig.clock.advance(0.2)
         #expect(rig.names == ["ready", "unreachable(no_answer)"])
     }
@@ -454,6 +457,93 @@ final class EngineRig {
         #expect(old.closedByClient, "the BYE answered, that socket goes")
         #expect(rig.media.appliedAnswers.isEmpty, "the abandoned dial's answer was taken for this call's")
         #expect(rig.names == ["ready"])
+    }
+
+    // MARK: A slow feature server (6 Dec 2026, a client install's first call after a quiet spell)
+
+    /**
+     * What the phone did on that call: tapped before its SIP socket was open, so the dial went ahead of the registration;
+     * the feature server, cold, did not answer within half a second, so it was cancelled and dialled once more, registered
+     * first; that second dial was answered 0.49 s after its own reply — as ITS half second ran out — so the answer crossed
+     * the CANCEL and was ended with a BYE. The BYE completed the call the credential was minted for, the server retired the
+     * credential at `completed`, the next fresh connection's REGISTER was refused
+     * (`register_failed`), and the call went to the WebSocket. A dial after a slow answer now waits
+     * `answerAfterSlowAnswer`, and the call connects on its second dial.
+     */
+    @Test func aSlowServersSecondDialWaitsForItsAnswerAndConnects() throws {
+        let rig = EngineRig()
+        rig.answerByHand()
+        rig.engine.prepare()
+        rig.engine.begin()                                   // the tap, before the socket opened
+        rig.engine.audioActivated()
+        rig.openSip()
+        let first = try #require(rig.invites.first)
+        rig.sockets.sip[0].deliver(ScriptedSbc.reply(first, 100))
+        rig.clock.advance(DialRules.answerAfterHeard + 0.01)  // the cold feature server: no answer within half a second
+        #expect(rig.sockets.sip.count == 2, "cancelled and dialled once more, registered first")
+        rig.openSip()
+        let s2 = rig.sockets.sip[1]
+        let second = try #require(rig.invites.last)
+        #expect(second.callId != first.callId)
+        s2.deliver(ScriptedSbc.reply(second, 100))
+        rig.clock.advance(DialRules.answerAfterHeard + 0.01)  // where the second dial's own half second ran out
+        #expect(!s2.sentMessages.contains { $0.method == "CANCEL" }, "a slow server's second dial was cancelled as its answer came")
+        #expect(rig.sockets.sip.count == 2)
+        s2.deliver(ScriptedSbc.answer(second))
+        rig.media.ice(.connected)
+        #expect(rig.names == ["ready", "connected"])
+        #expect(rig.minting.requests.count == 1)
+    }
+
+    /// The first dial's answer crossed its CANCEL (ACKed and BYEd, so that call completed and its credential was retired).
+    @Test func aRegistrationRefusedOnAFreshConnectionMintsANewCredentialAndConnects() throws {
+        let rig = EngineRig()
+        rig.answerByHand()
+        rig.ready()
+        rig.engine.audioActivated()
+        let s1 = rig.sockets.sip[0]
+        let first = try #require(rig.invites.first)
+        s1.deliver(ScriptedSbc.reply(first, 100))
+        rig.clock.advance(DialRules.answerAfterHeard + 0.01)
+        #expect(rig.sockets.sip.count == 2)
+        s1.deliver(ScriptedSbc.answer(first))                // the answer crossed the CANCEL
+        #expect(s1.sentMessages.suffix(2).map { $0.method ?? "reply" } == ["ACK", "BYE"])
+        rig.sbc.registerReply = 403                          // that call completed: the server retired the credential
+        var fresh = MintFixture.credential
+        fresh.username = "web-fresh"
+        rig.minting.outcome = .credential(fresh)
+        rig.openSip()
+        #expect(rig.names == ["ready"], "a retired credential sent the call to the WebSocket")
+        #expect(rig.minting.requests.count == 2, "a new credential for the same call")
+        #expect(rig.minting.requests.last?.body["session_id"] as? String == rig.engine.sessionId)
+        #expect(rig.sockets.sip.count == 3, "registered again on a new socket")
+        rig.clock.advance(0.3)
+        #expect(rig.sockets.sip[1].closedByClient, "the refused socket goes")
+        rig.sbc.registerReply = 200
+        rig.openSip()
+        let redial = try #require(rig.invites.last)
+        #expect(redial.callId != first.callId)
+        #expect(redial.header("From")?.contains("web-fresh") == true, "dialled on the new credential")
+        rig.sockets.sip[2].deliver(ScriptedSbc.answer(redial))
+        rig.media.ice(.connected)
+        #expect(rig.names == ["ready", "connected"])
+    }
+
+    /// A new credential once a call: refused again, the call goes to the WebSocket as before.
+    @Test func aRegistrationRefusedAgainOnTheNewCredentialFallsBack() throws {
+        let rig = EngineRig()
+        rig.answerByHand()
+        rig.ready()
+        rig.engine.audioActivated()
+        let first = try #require(rig.invites.first)
+        rig.sockets.sip[0].deliver(ScriptedSbc.reply(first, 100))
+        rig.clock.advance(DialRules.answerAfterHeard + 0.01)
+        rig.sbc.registerReply = 403
+        rig.openSip()
+        #expect(rig.minting.requests.count == 2)
+        rig.openSip()
+        #expect(rig.names == ["ready", "unreachable(register_failed)"])
+        #expect(rig.minting.requests.count == 2, "never a third credential")
     }
 
     @Test func anAbandonedDialWhoseInviteNeverSettlesLetsItsSocketGoAfterTheGrace() throws {

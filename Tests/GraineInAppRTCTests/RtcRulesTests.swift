@@ -57,6 +57,14 @@ import Testing
         #expect(DialRules.answerAfterHeard == 0.5, "a seatbelt: ~13x the 37 ms median answer, never 0.10.2's 3 s")
         // Two stuck dials, each with a second of setup, inside the attempt's 12 s: the redial must be reachable.
         #expect(Double(DialRules.maxDials) * (DialRules.answerAfterHeard + 1) < 12)
+        // 6 Dec 2026: once a dial of the call missed its half second, the server is slow — its later dials wait 3 s, on
+        // any link (the reply and the answer come the same way). A stuck server: the first dial's half second, then two
+        // dials on that clock (a first dial ahead of its registration is not counted), each with a second of setup.
+        #expect(DialRules.answerAfterSlowAnswer == 3)
+        #expect(DialRules.answerAfterHeard(pace: 1, afterSlowAnswer: false) == 0.5)
+        #expect(DialRules.answerAfterHeard(pace: 9, afterSlowAnswer: true) == 3, "the server's time, not the link's")
+        #expect(DialRules.answerAfterHeard + 1 + Double(DialRules.maxDials) * (DialRules.answerAfterSlowAnswer + 1) < 12)
+        #expect(DialRules.credentialRefusals == [401, 403, 407])
         #expect(DialRules.iceConnectDeadline == 8)
         #expect(DialRules.registerDeadline == 15)
         // A dial given up on keeps its socket for its CANCEL's ending: the voice bar's grace.

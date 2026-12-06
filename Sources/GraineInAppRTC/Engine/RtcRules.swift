@@ -310,6 +310,31 @@ enum DialRules {
     }
 
     /**
+     * …and once a dial of this call has missed that half second, every later dial of it waits this long instead. The
+     * server that missed it was SLOW at least as often as it was stuck: a client install's first call after a quiet
+     * spell (6 Dec 2026) did not answer its first dial within half a second and answered the second 0.49 s after that
+     * dial's own reply — as its half second ran out — so the answer crossed the CANCEL and was ended at once. That BYE
+     * completed the call the credential was minted for, the server retired the credential, and the next registration
+     * was refused: a call that was about to connect went to the WebSocket. A server that is stuck still goes there,
+     * three seconds later, well inside the attempt's budget. Not scaled by the link's pace: the dial's reply and its
+     * answer come the same way, so the time between them is the server's, and three seconds hold a slow link's jitter.
+     */
+    static let answerAfterSlowAnswer = 3.0
+
+    /// The answer clock for a dial: `answerAfterHeard` until a dial of this call has missed it, `answerAfterSlowAnswer` after.
+    static func answerAfterHeard(pace: Double, afterSlowAnswer: Bool) -> Double {
+        afterSlowAnswer ? answerAfterSlowAnswer : answerAfterHeard(pace: pace)
+    }
+
+    /**
+     * A REGISTER on a fresh connection refused for its credential: the server retired it, because a dial of this call
+     * placed with it completed (an answer that crossed a CANCEL is ACKed and BYEd — completed). Such a refusal is
+     * answered with a new credential, once a call; a first registration refused is not (nothing of this call's ended
+     * that credential, so a new one would only be refused the same way).
+     */
+    static let credentialRefusals: Set<Int> = [401, 403, 407]
+
+    /**
      * …and a third dial, when the failure was the LINK's: nothing came back to
      * the INVITE, the socket closed under it, a request timed out on the way, or
      * the server refused it with 491 for its own race (a +300 ms link on

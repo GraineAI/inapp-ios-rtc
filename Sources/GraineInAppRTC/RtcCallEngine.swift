@@ -211,6 +211,10 @@ final class RtcCallEngine: GraineRtcCall {
     /// The mint's refusal was cured once (APP-IDENTITY.md §2.3): a second one stands.
     private var cureTried = false
     private var freshConnections = 0
+    /// A dial of this call missed `DialRules.answerAfterHeard`: the server is slow, and every later dial waits `answerAfterSlowAnswer`.
+    private var slowAnswerSeen = false
+    /// A fresh connection's REGISTER was refused for its retired credential and a new one minted: once a call.
+    private var remintedForRefusal = false
     private var budgetTimer: RtcTimer?
     private var heardTimer: RtcTimer?
     /// The ceiling: `DialRules.answerDeadline` from the dial, whatever it heard.
@@ -781,6 +785,18 @@ final class RtcCallEngine: GraineRtcCall {
                 // The dial out decides: the SBC challenges the INVITE itself.
                 return trace("sip: the registration was refused (\(describe(failure))) with the dial already out")
             }
+            // A fresh connection's REGISTER refused for its credential: the server retired it when a dial of this call
+            // placed with it completed. A new one, once, and the call goes on inside WebRTC.
+            if redialing, !remintedForRefusal, let code = failure.code, DialRules.credentialRefusals.contains(code) {
+                remintedForRefusal = true
+                trace("sip: the registration was refused (\(describe(failure))) on a fresh connection — its credential ended with an earlier dial of this call; minting a new one")
+                let old = ua
+                ua = nil
+                uaGeneration += 1
+                registerTimer?.cancel()
+                old?.shutDown()
+                return mint()
+            }
             giveUp(.registerFailed, "the registration was refused (\(describe(failure)))")
 
         case .transportLost(let detail):
@@ -825,10 +841,13 @@ final class RtcCallEngine: GraineRtcCall {
             // `.answered` comes as the 200 is read, before its SDP is applied, and stops it.
             if answerClock == nil {
                 let seq = dialSeq
-                // Exactly half a second on a good link; longer only on a link measured to be slow.
-                answerClock = clock.after(DialRules.answerAfterHeard(pace: pace())) { [weak self] in
+                // Exactly half a second on a good link; longer only on a link measured to be slow — and, once a dial of
+                // this call has missed it, `answerAfterSlowAnswer`: that server is slow, and a second half second only
+                // cancels an answer on its way (whose BYE would end the credential with it).
+                answerClock = clock.after(DialRules.answerAfterHeard(pace: pace(), afterSlowAnswer: slowAnswerSeen)) { [weak self] in
                     guard let self = self, seq == self.dialSeq, self.phase == .dialing else { return }
                     self.answerClock = nil
+                    self.slowAnswerSeen = true
                     self.dialFailed(cause: "no_answer", code: nil)
                 }
             }
