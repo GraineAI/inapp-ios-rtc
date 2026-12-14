@@ -14,15 +14,25 @@ In Xcode: **File → Add Package Dependencies…**, enter
 library to the target that uses `GraineInApp`. In a `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.15.6"),
-.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.15.6")
+.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.15.7"),
+.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.15.7")
 ```
 
-Always the same version as GraineInApp. With CocoaPods: `pod 'GraineInAppRTC'`.
+Always the same version as GraineInApp. With CocoaPods, both lines name the
+repository and the tag, because the CocoaPods registry takes no new versions:
 
-That is all: no code, no `Info.plist` entry, no capability beyond the calls'
-own. The calls find the module at runtime. A build that strips code nothing
-references can make sure of it at launch:
+```ruby
+pod 'GraineInApp', :git => 'https://github.com/GraineAI/inapp-ios.git', :tag => '0.15.7'
+pod 'GraineInAppRTC', :git => 'https://github.com/GraineAI/inapp-ios-rtc.git', :tag => '0.15.7'
+```
+
+Add one `Info.plist` entry, `NSCameraUsageDescription`: WebRTC contains camera code,
+and App Store processing refuses a build that has it without the entry (ITMS-90683).
+Calls are audio only, so say that the camera is never turned on.
+
+That is all: no code, no capability beyond the calls' own. The calls find the
+module at runtime. A build that strips code nothing references can make sure of it
+at launch:
 
 ```swift
 import GraineInAppRTC
