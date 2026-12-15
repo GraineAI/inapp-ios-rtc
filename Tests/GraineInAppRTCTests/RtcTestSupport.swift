@@ -414,6 +414,15 @@ final class ScriptedMinting: RtcMinting {
         held?()
         held = nil
     }
+
+    /// What a second ask, on a connection of its own, is answered; nil: it goes unanswered too.
+    var afresh: RtcMintOutcome?
+    private(set) var again: [[String: Any]] = []
+
+    func mintAfresh(_ url: URL, body: Data, done: @escaping (RtcMintOutcome) -> Void) {
+        again.append((try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:])
+        if let outcome = afresh { done(outcome) }
+    }
 }
 
 enum MintFixture {

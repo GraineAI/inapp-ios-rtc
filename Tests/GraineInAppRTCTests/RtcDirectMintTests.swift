@@ -11,7 +11,8 @@ import Testing
  * one call: the warm one is asked for the next call's id, which the call the
  * customer places takes; a ringing call's is asked for its own id; any other
  * call takes the web route — whose answer's grant is that call's own. A
- * warm-up with a usable grant sends nothing; each failure costs one short
+ * warm-up with a usable grant sends nothing; a call placed while its grant is
+ * on its way asks both roads, and the first credential is its own; each failure costs one short
  * request; a gate's refusal ends the call as the web route's would; "off"
  * rests ten minutes, then the gateway is asked again.
  */
@@ -176,6 +177,229 @@ import Testing
         d.gateway.release(.grantOnly)
         d.ring("call_ring000003")
         #expect(d.gateway.kinds() == [.grantOnly, .probe], "in hand: not asked again")
+    }
+
+    // MARK: A web route with no answer yet
+
+    /// A call with no grant, its request to the web route unanswered: `second` is what asking once more brings.
+    private func unanswered(_ second: RtcMintOutcome?) -> EngineRig {
+        let rig = EngineRig()
+        rig.minting.hold = true
+        rig.minting.outcome = webRoute("web-first")
+        rig.minting.afresh = second
+        rig.engine.prepare()
+        return rig
+    }
+
+    @Test func aWebRouteWithNoAnswerIsAskedOnceMoreAndTheFirstCredentialIsTheCalls() {
+        let rig = unanswered(webRoute("web-second"))
+        rig.clock.advance(1.49)
+        #expect(rig.minting.again.isEmpty, "an answer may still be on its way")
+        rig.clock.advance(0.02)
+        #expect(rig.minting.requests.count == 1)
+        #expect(rig.minting.again.count == 1, "asked once more, on a connection of its own")
+        #expect(rig.minting.again.first?["session_id"] as? String == rig.engine.sessionId, "for the same call")
+        rig.minting.release()
+        rig.openSip()
+        rig.engine.begin()
+        #expect(registered(rig) == ["web-second"], "one call, one credential: the first request's, later, is nobody's")
+        #expect(rig.names == ["ready"])
+        rig.clock.advance(5)
+        #expect(rig.minting.again.count == 1, "never a third time")
+    }
+
+    @Test func anAnswerInTimeAsksForNothingMore() {
+        let rig = unanswered(webRoute("web-second"))
+        rig.clock.advance(1.4)
+        rig.minting.release()
+        rig.openSip()
+        rig.clock.advance(3)
+        #expect(rig.minting.again.isEmpty)
+        #expect(registered(rig) == ["web-first"])
+        // Nor does a call hung up meanwhile.
+        let over = unanswered(webRoute("web-second"))
+        over.engine.hangUp()
+        over.clock.advance(3)
+        #expect(over.minting.again.isEmpty)
+    }
+
+    @Test func theSecondAskBringsOnlyACredentialAndTheFirstOnesAnswerStands() {
+        for second in [.refused(status: 429, code: "rate_limited", message: nil), .refused(status: 502, code: nil, message: nil), .unreachable("timed out"), nil] as [RtcMintOutcome?] {
+            let rig = unanswered(second)
+            rig.clock.advance(2)
+            #expect(rig.minting.again.count == 1)
+            #expect(rig.names.isEmpty, "the first request is still on its way: nothing is given up")
+            rig.minting.release()
+            rig.openSip()
+            rig.engine.begin()
+            #expect(registered(rig) == ["web-first"])
+            #expect(rig.names == ["ready"])
+        }
+        // A gate's refusal is the first request's to bring, as ever.
+        let rig = EngineRig()
+        rig.minting.hold = true
+        rig.minting.outcome = .refused(status: 409, code: "agent_off", message: "This agent is switched off.")
+        rig.minting.afresh = .refused(status: 502, code: nil, message: nil)
+        rig.engine.prepare()
+        rig.clock.advance(2)
+        rig.minting.release()
+        rig.openSip()
+        #expect(registered(rig).isEmpty)
+        #expect(rig.lines.contains("rtc: refused by the call session: agent_off"))
+    }
+
+    // MARK: A call placed while its grant is still on its way (the first seconds after the app opens)
+
+    /// A credential told apart by its SIP user: whose answer the call took.
+    private func webRoute(_ user: String = "web-route") -> RtcMintOutcome {
+        var credential = MintFixture.credential
+        credential.username = user
+        return .credential(credential)
+    }
+
+    private func gatewayAnswer(_ user: String = "web-gateway") -> RtcHTTPAnswer {
+        .answered(status: 200, data: Data(MintFixture.response.replacingOccurrences(of: "web-0123456789abcdef", with: user).utf8))
+    }
+
+    /// Whose credentials the call registered with.
+    private func registered(_ rig: EngineRig) -> Set<String> {
+        Set(rig.sbc.received.filter { $0.method == "REGISTER" }.compactMap { $0.header("From") }.compactMap {
+            $0.components(separatedBy: "sip:").last?.components(separatedBy: "@").first
+        })
+    }
+
+    /// A call placed before the answer to its grant request is here, and prepared while the web route is asked too.
+    private func placedEarly(_ d: DirectRig, gateway: RtcHTTPAnswer? = nil) -> EngineRig {
+        d.gateway.holding = [.grantOnly]
+        d.gateway.direct = [gateway ?? gatewayAnswer()]
+        d.warm()
+        let rig = d.place()
+        rig.minting.hold = true
+        rig.minting.outcome = webRoute()
+        rig.engine.prepare()
+        return rig
+    }
+
+    @Test func aCallPlacedWhileItsGrantIsOnItsWayAsksBothRoadsAndTheFirstCredentialIsItsOwn() throws {
+        let d = DirectRig()
+        let rig = placedEarly(d)
+        #expect(d.lastId == "call_next1", "the id its grant is being asked for")
+        #expect(rig.minting.requests.count == 1, "the web route at once, as ever")
+        #expect(rig.lines.contains("rtc: direct mint: this call's grant is on its way — minting on the web route"))
+        #expect(d.gateway.directs.isEmpty)
+        d.gateway.release(.grantOnly)
+        let direct = try #require(d.gateway.directs.first, "the grant landed first: the gateway too")
+        #expect(direct.grant == DirectFixture.grant(1))
+        #expect(direct.json?["session_id"] as? String == rig.engine.sessionId, "for the same call")
+        rig.minting.release()
+        rig.openSip()
+        rig.engine.begin()
+        #expect(registered(rig) == ["web-gateway"], "one call, one credential: the web route's, later, is nobody's")
+        #expect(rig.lines.filter { $0.contains("minted") }.count == 1)
+        #expect(rig.names == ["ready"])
+        #expect(d.gateway.directs.count == 1)
+        #expect(d.next?.callId == "call_next2", "the next call's grant follows, for an id of its own")
+    }
+
+    @Test func theWebRoutesCredentialFirstAsksTheGatewayForNothing() {
+        let d = DirectRig()
+        let rig = placedEarly(d)
+        rig.minting.release()
+        rig.openSip()
+        rig.engine.begin()
+        #expect(rig.names == ["ready"])
+        d.gateway.release(.grantOnly)
+        #expect(d.gateway.directs.isEmpty, "the call has its credential: none is minted for nobody")
+        #expect(registered(rig) == ["web-route"])
+        #expect(d.grant(for: "call_next1") == DirectFixture.grant(1), "that call's still, for its redial")
+        #expect(d.next?.callId == "call_next2", "and the next call's is asked for")
+    }
+
+    @Test func aGrantThatNeverLandsOrIsNotTakenLeavesTheCallToTheWebRoute() {
+        // The web route refuses the grant request; the gateway refuses the grant; the gateway has no answer.
+        let refused = RtcHTTPAnswer.answered(status: 401, data: Data(#"{"code":"grant_invalid"}"#.utf8))
+        for (grant, gateway) in [(false, refused), (true, refused), (true, .failed("timed out"))] as [(Bool, RtcHTTPAnswer)] {
+            let d = DirectRig()
+            if !grant { d.gateway.grantOnly = { _ in .answered(status: 429, data: Data(#"{"code":"rate_limited"}"#.utf8)) } }
+            let rig = placedEarly(d, gateway: gateway)
+            d.gateway.release(.grantOnly)
+            #expect(d.gateway.directs.count == (grant ? 1 : 0))
+            rig.minting.release()
+            rig.openSip()
+            rig.engine.begin()
+            #expect(rig.names == ["ready"])
+            #expect(registered(rig) == ["web-route"])
+            #expect(rig.minting.requests.count == 1, "asked once")
+        }
+    }
+
+    @Test func aGatesRefusalThatComesFirstIsTheCallsAnswer() {
+        let d = DirectRig()
+        let rig = placedEarly(d, gateway: .answered(status: 409, data: Data(#"{"detail":"This agent is switched off.","code":"agent_off"}"#.utf8)))
+        d.gateway.release(.grantOnly)
+        rig.minting.release()
+        rig.openSip()
+        rig.engine.begin()
+        #expect(registered(rig).isEmpty, "nothing is dialled on the other road's credential")
+        #expect(!rig.names.contains("ready"))
+        #expect(rig.lines.contains("rtc: refused by the call session: agent_off"))
+    }
+
+    @Test func aCallHungUpBeforeItsGrantLandsMintsNothingAtTheGateway() {
+        let d = DirectRig()
+        let rig = placedEarly(d)
+        rig.engine.hangUp()
+        d.gateway.release(.grantOnly)
+        rig.minting.release()
+        rig.openSip()
+        #expect(d.gateway.directs.isEmpty, "the call is over: no credential for it")
+        #expect(registered(rig).isEmpty)
+    }
+
+    @Test func anotherCustomerMeanwhileLetsTheWaitingCallsGrantGo() {
+        let d = DirectRig()
+        let rig = placedEarly(d)
+        d.warm(customer: "customer-2")
+        d.gateway.release(.grantOnly)
+        #expect(d.gateway.directs.isEmpty, "the first customer's grant mints nothing once another is here")
+        rig.minting.release()
+        rig.openSip()
+        rig.engine.begin()
+        #expect(registered(rig) == ["web-route"], "the call goes on, as ever")
+        #expect(d.next?.callId == "call_next2")
+    }
+
+    @Test func aRenewalOnItsWayGoesWithTheCallThatTakesItsIdAndNeverToTheNextOneToo() {
+        let d = DirectRig()
+        d.warm()
+        d.clock.advance(480)                                   // past half its life: renewed, for the same next call
+        d.gateway.holding = [.grantOnly]
+        d.warm()
+        #expect(d.gateway.sent.last?.json?["callId"] as? String == "call_next1")
+        #expect(d.take() == "call_next1", "a call is placed before the renewal is here")
+        #expect(d.take() == nil, "two calls never share an id")
+        d.gateway.release(.grantOnly)
+        #expect(d.take() == nil, "the renewal is the first call's")
+        #expect(d.grant(for: "call_next1") == DirectFixture.grant(2))
+        d.warm()
+        #expect(d.next?.callId == "call_next2")
+    }
+
+    @Test func aRingAnsweredBeforeItsGrantLandsTakesTheFirstCredentialToo() {
+        let d = DirectRig()
+        d.gateway.holding = [.grantOnly]
+        d.gateway.direct = [gatewayAnswer()]
+        d.ring("call_ring000004")
+        let answered = d.call(callId: "call_ring000004")
+        answered.minting.hold = true
+        answered.minting.outcome = webRoute()
+        answered.engine.prepare()
+        d.gateway.release(.grantOnly)
+        answered.minting.release()
+        answered.openSip()
+        answered.engine.begin()
+        #expect(answered.names == ["ready"])
+        #expect(registered(answered) == ["web-gateway"])
     }
 
     // MARK: Warm-ups cost nothing while a grant is usable
@@ -581,6 +805,50 @@ import Testing
         signedOut.warm(customer: nil)
         #expect(signedOut.gateway.sent.last?.json?["identity"] == nil, "signed out: a grant for nobody in particular")
         #expect(signedOut.next?.grant == DirectFixture.grant(2))
+    }
+
+    /// 0.15.9: asked for on the settings an earlier launch kept (`identity.field`), it serves the call placed once this launch's are here, and the other way round.
+    @Test func aGrantAskedForOnTheKeptSettingsIsTheSameCustomers() throws {
+        func body(_ field: String?, callId: String? = nil, sessionId: String = "") throws -> Data {
+            var o = try #require(try JSONSerialization.jsonObject(with: DirectFixture.body(sessionId: sessionId, callId: callId)) as? [String: Any])
+            if let field = field { o["identity"] = ["value": "customer-1", "field": field] }
+            return try JSONSerialization.data(withJSONObject: o)
+        }
+        let web = "https://www.graine.ai"
+        for (asked, placed) in [("user_id", nil), ("user_id", "user_id"), (nil, "user_id")] as [(String?, String?)] {
+            let d = DirectRig()
+            d.mint.warm(baseUrl: web, body: try body(asked))
+            #expect((d.gateway.sent.first?.json?["identity"] as? [String: Any])?["field"] as? String == asked, "sent as it was read")
+            d.mint.warm(baseUrl: web, body: try body(placed))
+            #expect(d.gateway.kinds() == [.grantOnly, .probe], "the same customer: nothing is asked for again")
+            let id = try #require(d.mint.takeCallId(baseUrl: web, body: try body(placed)))
+            #expect(id == "call_next1")
+            var answer: RtcDirectAnswer?
+            d.mint.mint(baseUrl: web, body: try body(placed, callId: id, sessionId: "0123456789abcdef0123456789abcdef")) { answer = $0 }
+            guard case .minted? = answer else { Issue.record("minted on the web route"); continue }
+            #expect(d.gateway.directs.last?.grant == DirectFixture.grant(1))
+        }
+    }
+
+    /// The settings it was asked for on no longer stand: every grant of the agent's goes, one still on its way too.
+    @Test func grantsAskedForOnSettingsThatNoLongerStandAreLetGo() {
+        let web = "https://www.graine.ai"
+        let d = DirectRig()
+        d.warm()
+        #expect(d.next?.callId == "call_next1")
+        d.mint.forgetGrants(baseUrl: web, body: DirectFixture.body(sessionId: ""))
+        #expect(d.next == nil)
+        #expect(d.take() == nil, "the call takes an id of its own")
+        d.warm()
+        #expect(d.next?.callId == "call_next2", "asked for again")
+
+        let held = DirectRig()
+        held.gateway.holding = [.grantOnly]
+        held.warm()
+        held.mint.forgetGrants(baseUrl: web, body: DirectFixture.body(sessionId: ""))
+        held.gateway.release(.grantOnly)
+        #expect(held.grant(for: "call_next1") == nil, "the answer to the old question is kept for nobody")
+        #expect(held.take() == nil)
     }
 
     @Test func aCustomerWhoChangesWhileAGrantIsAskedForGetsTheirOwn() {

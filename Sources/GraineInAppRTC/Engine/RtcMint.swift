@@ -111,6 +111,12 @@ enum RtcMintOutcome: Equatable {
 
 protocol RtcMinting: AnyObject {
     func mint(_ url: URL, body: Data, done: @escaping (RtcMintOutcome) -> Void)
+    /// The same, on a connection of its own: the one before it may be stuck (`RtcCallEngine.askAgainSeconds`).
+    func mintAfresh(_ url: URL, body: Data, done: @escaping (RtcMintOutcome) -> Void)
+}
+
+extension RtcMinting {
+    func mintAfresh(_ url: URL, body: Data, done: @escaping (RtcMintOutcome) -> Void) { mint(url, body: body, done: done) }
 }
 
 final class URLSessionRtcMinting: RtcMinting {
@@ -141,6 +147,11 @@ final class URLSessionRtcMinting: RtcMinting {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             done(Self.outcome(status: status, data: data))
         }.resume()
+    }
+
+    func mintAfresh(_ url: URL, body: Data, done: @escaping (RtcMintOutcome) -> Void) {
+        let own = URLSessionRtcMinting()
+        own.mint(url, body: body) { outcome in withExtendedLifetime(own) { done(outcome) } }
     }
 
     static func outcome(status: Int, data: Data?) -> RtcMintOutcome {

@@ -119,13 +119,18 @@ struct RtcMintBodyParts {
      * Changes exactly when who a grant is for changes: the key and every
      * identity field — the identity token among them (a grant carries the
      * verdict it was signed under). Not what renews on its own: the app's
-     * declaration (its pass, daily) and the user pass (hourly).
+     * declaration (its pass, daily) and the user pass (hourly). Nor whose
+     * settings said which trait names them (`identity.field`): a grant asked
+     * for on the ones an earlier launch kept serves the call placed once this
+     * launch's are here — the core lets it go when those name another
+     * (`forgetGrants`).
      */
     var identityKey: String {
         var who = identityFields
         who.removeValue(forKey: "app")
         if var identity = who["identity"] as? [String: Any] {
             identity.removeValue(forKey: "pass")
+            identity.removeValue(forKey: "field")
             who["identity"] = identity
         }
         return DirectJSON.text(who) ?? publishableKey
@@ -147,6 +152,31 @@ struct RtcMintBodyParts {
         if let variables = variables { body["variables"] = variables }
         if audioReadySignal { body["audio_ready_signal"] = true }
         return DirectJSON.data(body)
+    }
+}
+
+/**
+ * One mint of a call, as it is awaited: while its grant is still on its way
+ * two roads may answer it (RtcDirectMint.mint's `late`), and the first to
+ * answer is its answer. Any thread.
+ */
+final class RtcAwaitedMint {
+    private let lock = NSLock()
+    private var open = true
+
+    /// The call still has no answer to this mint.
+    var isOpen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return open
+    }
+
+    /// This answer is the mint's: true once, for the first.
+    func take() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        defer { open = false }
+        return open
     }
 }
 
@@ -232,6 +262,8 @@ final class RtcDirectMint {
     /// Grants on their way: each agent's next call's (one at a time), and ringing calls'.
     private var askingNext: [String: GrantKey] = [:]
     private var askingCalls: Set<GrantKey> = []
+    /// The calls dialling while their grant is on its way: what each does when it lands (nil: it never did).
+    private var landing: [GrantKey: (Held?) -> Void] = [:]
     /// Agents whose web route signs no grants (it answered `direct: null`): not asked again until a mint brings one.
     private var unoffered: Set<String> = []
     /// No grant request for an agent before this (wall clock): the web route refused the last one.
@@ -329,19 +361,28 @@ final class RtcDirectMint {
     /**
      * The id the call about to be placed takes: the one its agent's
      * next-call grant was asked for, while that grant is this customer's and
-     * usable. Taken, the grant is that call's alone; the next call's is
-     * fetched once this call's mint is done. Nil: the call takes an id of its
-     * own and is minted on the web route, as before. Answers at once; any
-     * thread but this object's clock.
+     * usable — or still on its way, as in the first seconds after the app
+     * opens: the call mints on the web route at once, and with the grant if it
+     * lands first (`mint`'s `late`). Taken, the grant is that call's alone; the
+     * next call's is fetched once this call's mint is done. Nil: the call takes
+     * an id of its own and is minted on the web route, as before. Answers at
+     * once; any thread but this object's clock.
      */
     func takeCallId(baseUrl: String, body: Data) -> String? {
         clock.sync { [self] in
             guard let parts = RtcMintBodyParts(body) else { return nil }
             let slot = Self.slotKey(baseUrl, parts.publishableKey)
             forgetOthers(slot, identity: parts.identityKey, log: nil)
-            guard restingNow() == nil, let kept = next[slot], let h = held[kept], h.usable(at: now) else { return nil }
+            guard restingNow() == nil else { return nil }
+            let coming = askingNext[slot]
+            guard let key = next[slot].flatMap({ held[$0]?.usable(at: now) == true ? $0 : nil }) ?? coming else { return nil }
             next[slot] = nil
-            return kept.callId
+            // On its way for this very call, its first or a renewal: this call's when it lands, never the next one's too.
+            if coming == key {
+                askingNext[slot] = nil
+                askingCalls.insert(key)
+            }
+            return key.callId
         }
     }
 
@@ -351,23 +392,49 @@ final class RtcDirectMint {
      * The call's credential from the gateway, or the web route. `done` runs on
      * this object's clock. Any thread. `tokens`: the agent's server tokens, for
      * the next call's grant fetched behind this mint.
+     *
+     * `late`: the call's own grant may still be on its way — it was placed in
+     * the seconds after the app opened, or its customer changed while it rang.
+     * `done` then says the web route at once, as ever, and the moment the grant
+     * lands the credential is asked for at the gateway too, while the mint is
+     * still awaited: `late` hears it, and whichever comes first is the call's.
+     * Nothing waits, and a grant that never lands changes nothing.
      */
-    func mint(baseUrl: String, body: Data, tokens: GraineRtcTokens? = nil, done: @escaping (RtcDirectAnswer) -> Void) {
-        clock.run { [self] in attempt(baseUrl: baseUrl, body: body, tokens: tokens, done: done) }
+    func mint(baseUrl: String, body: Data, tokens: GraineRtcTokens? = nil, late: (mint: RtcAwaitedMint, answer: (RtcMintOutcome) -> Void)? = nil,
+              done: @escaping (RtcDirectAnswer) -> Void) {
+        clock.run { [self] in attempt(baseUrl: baseUrl, body: body, tokens: tokens, late: late, done: done) }
     }
 
-    private func attempt(baseUrl: String, body: Data, tokens: GraineRtcTokens?, done: @escaping (RtcDirectAnswer) -> Void) {
+    private func attempt(baseUrl: String, body: Data, tokens: GraineRtcTokens?, late: (mint: RtcAwaitedMint, answer: (RtcMintOutcome) -> Void)?,
+                         done: @escaping (RtcDirectAnswer) -> Void) {
         guard let parts = RtcMintBodyParts(body) else { return done(.webRoute("the mint's body names no publishable key")) }
         let slot = Self.slotKey(baseUrl, parts.publishableKey)
         // Whatever this call's mint comes to, the next call's grant follows it, under the same rules as a warm-up —
         // for this call's customer, unless the app has already moved on to another.
-        let finish: (RtcDirectAnswer) -> Void = { [self] answer in
-            done(answer)
+        let follow: () -> Void = { [self] in
             guard restingNow() == nil, next[slot].map({ $0.identity == parts.identityKey }) ?? true else { return }
             warmNext(slot, baseUrl: baseUrl, parts: parts, tokens: tokens, log: nil)
         }
+        let finish: (RtcDirectAnswer) -> Void = { answer in
+            done(answer)
+            follow()
+        }
         if let why = restingNow() { return finish(.webRoute("resting (\(why))")) }
         let key = GrantKey(slot: slot, identity: parts.identityKey, callId: parts.callId)
+        if held[key] == nil, askingCalls.contains(key), let late = late {
+            // Its own, still on its way: the web route now, and the grant if it lands first. No wait for the gateway's
+            // probe: the web route is on its way too. The next call's grant follows this one.
+            landing[key] = { [self] h in
+                guard let h = h, h.usable(at: now), late.mint.isOpen else { return follow() }
+                request(h.offer.url, json: parts.directBody(grant: h.offer.grant), timeout: Self.mintTimeout) { [self] answer in
+                    answered(answer, key: key, offer: h.offer) { answer in
+                        if case .minted(let outcome) = answer { late.answer(outcome) }
+                        follow()
+                    }
+                }
+            }
+            return done(.webRoute("this call's grant is on its way"))
+        }
         // A grant asked for any other call, or any other customer, never carries this one.
         guard let h = held[key] else { return finish(.webRoute("no grant for this call")) }
         guard h.usable(at: now) else {
@@ -481,7 +548,25 @@ final class RtcDirectMint {
         if let kept = next[slot], kept.identity != identity { next[slot] = nil }
         if let asking = askingNext[slot], asking.identity != identity { askingNext[slot] = nil }
         askingCalls = askingCalls.filter { $0.slot != slot || $0.identity == identity }
+        landing = landing.filter { $0.key.slot != slot || $0.key.identity == identity }
         if !theirs.isEmpty { log?("direct mint: the customer changed — the grants asked for the one before are let go") }
+    }
+
+    /**
+     * Every grant this agent holds goes, with any on its way: they were asked
+     * for on settings that no longer stand (GraineRtcModule.forgetPrepared).
+     * `body` is a mint body: only whose key it names is read. Any thread.
+     */
+    func forgetGrants(baseUrl: String, body: Data) {
+        clock.run { [self] in
+            guard let parts = RtcMintBodyParts(body) else { return }
+            let slot = Self.slotKey(baseUrl, parts.publishableKey)
+            for key in held.keys.filter({ $0.slot == slot }) { held[key] = nil }
+            next[slot] = nil
+            askingNext[slot] = nil
+            askingCalls = askingCalls.filter { $0.slot != slot }
+            landing = landing.filter { $0.key.slot != slot }
+        }
     }
 
     /**
@@ -523,6 +608,8 @@ final class RtcDirectMint {
         let forNext = askingNext[key.slot] == key
         if forNext { askingNext[key.slot] = nil }
         let forCall = askingCalls.remove(key) != nil
+        // A call dialling meanwhile hears what became of it once that is settled.
+        defer { landing.removeValue(forKey: key)?(held[key]) }
         guard forNext || forCall else { return }
         switch answer {
         case .answered(200, let data, _):

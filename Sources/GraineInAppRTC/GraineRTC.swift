@@ -49,6 +49,11 @@ final class GraineInAppRTCModule: NSObject, GraineRtcModule {
         RtcDirectMint.shared.takeCallId(baseUrl: request.baseUrl, body: request.mintBody(""))
     }
 
+    /// The agent's grants were asked for on settings that no longer stand: let go, with any on their way.
+    func forgetPrepared(_ request: GraineRtcRequest) {
+        RtcDirectMint.shared.forgetGrants(baseUrl: request.baseUrl, body: request.mintBody(""))
+    }
+
     /// CallKit took the audio session back after its call was over: WebRTC's view of the session follows (Engine/RtcAudioGate.swift).
     func audioSessionDeactivated() {
         #if os(iOS)

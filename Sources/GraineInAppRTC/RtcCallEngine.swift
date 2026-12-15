@@ -116,6 +116,8 @@ final class RtcCallEngine: GraineRtcCall {
     static let audioReportSeconds = 1.0
     /// Audio arriving with nothing played this long: the phone's audio is started again, once.
     static let playoutStallSeconds = 2.0
+    /// With no answer from the web route in this long, a call's credential is asked for once more (`mintOnWebRoute`).
+    static let askAgainSeconds = 1.5
     /**
      * The audio is said ready (the agent's greeting waits for it) only once its playout has run this long, steadily,
      * with the call's audio on. A deactivation that lands just after the audio started — the call before's, on a
@@ -161,6 +163,10 @@ final class RtcCallEngine: GraineRtcCall {
     private var credential: RtcCredential?
     /// The credential came from the telephony gateway (for the prepared report).
     private var mintedDirect = false
+    /// The mint the call waits for now: two roads may answer it (`mintNow`), and the first to answer is its answer.
+    private var awaitedMint: RtcAwaitedMint?
+    /// The web route was asked and has not answered: asked once more when this fires (`mintOnWebRoute`).
+    private var againTimer: RtcTimer?
     /// The audio gate was taken (`callBegins`): released exactly once, by the leg that took it.
     private var audioTaken = false
     /// Prepared ahead of the tap, and the transport row to send at media — said by the call that dials it; under `sinkLock`.
@@ -558,7 +564,9 @@ final class RtcCallEngine: GraineRtcCall {
      * takes it straight to the telephony gateway; the answer is the
      * credential, a gate's refusal, or "the web route", which is then asked as
      * before. Each failure of the direct mint costs one short request and
-     * nothing else.
+     * nothing else. A call tapped in the first seconds after the app opened
+     * finds its grant still on its way: both roads at once, and the first
+     * credential is the call's.
      */
     /**
      * What the call session needs first is made ready by the core
@@ -583,21 +591,34 @@ final class RtcCallEngine: GraineRtcCall {
         }
         mark("mint_sent")
         let body = request.mintBody(sessionId)
+        // The one before, if any, is awaited no more.
+        _ = awaitedMint?.take()
+        let awaited = RtcAwaitedMint()
+        awaitedMint = awaited
         guard let direct = parts.direct else {
-            return mintOnWebRoute(url, base: base, body: body)
+            return mintOnWebRoute(url, base: base, body: body, awaited: awaited)
         }
-        direct.mint(baseUrl: base, body: body, tokens: request.clientTokens) { [weak self] answer in
+        let late: (RtcMintOutcome) -> Void = { [weak self] outcome in
+            self?.clock.run { self?.answered(awaited, outcome, at: "the gateway") }
+        }
+        direct.mint(baseUrl: base, body: body, tokens: request.clientTokens, late: (awaited, late)) { [weak self] answer in
             self?.clock.run {
                 guard let self = self, self.phase == .preparing || self.redialing else { return }
                 switch answer {
                 case .minted(let outcome):
-                    self.minted(outcome, at: "the gateway")
+                    self.answered(awaited, outcome, at: "the gateway")
                 case .webRoute(let why):
                     self.trace("direct mint: \(why) — minting on the web route")
-                    self.mintOnWebRoute(url, base: base, body: body)
+                    self.mintOnWebRoute(url, base: base, body: body, awaited: awaited)
                 }
             }
         }
+    }
+
+    /// One mint, one answer: the other road's, later, is nobody's.
+    private func answered(_ awaited: RtcAwaitedMint, _ outcome: RtcMintOutcome, at place: String?) {
+        guard phase == .preparing || redialing, awaited.take() else { return }
+        minted(outcome, at: place)
     }
 
     /**
@@ -606,8 +627,25 @@ final class RtcCallEngine: GraineRtcCall {
      * carries the agent's newest token, and a refusal a fresh one can lift is
      * sent once more with it (GraineRtcTokens) — never in `body`, which is what
      * the grant is kept for.
+     *
+     * With no answer in `askAgainSeconds` the same is asked once more, on a
+     * connection of its own, and the first credential is the call's: a request
+     * the network lost is not heard of for ten seconds, and all that while the
+     * caller hears nothing. Only a credential counts from that one: a refusal
+     * or a failure stays the first request's to bring, and it is still on its way.
      */
-    private func mintOnWebRoute(_ url: URL, base: String, body: Data) {
+    private func mintOnWebRoute(_ url: URL, base: String, body: Data, awaited: RtcAwaitedMint) {
+        askWebRoute(url, base: base, body: body, awaited: awaited, afresh: false)
+        againTimer?.cancel()
+        guard awaited.isOpen else { return }
+        againTimer = clock.after(Self.askAgainSeconds) { [weak self] in
+            guard let self = self, awaited.isOpen, self.phase == .preparing || self.redialing else { return }
+            self.trace("no answer from the web route after \(self.ms(since: "mint_sent")) ms: asked once more")
+            self.askWebRoute(url, base: base, body: body, awaited: awaited, afresh: true)
+        }
+    }
+
+    private func askWebRoute(_ url: URL, base: String, body: Data, awaited: RtcAwaitedMint, afresh: Bool) {
         let minting = parts.minting
         let answered: (RtcMintOutcome) -> Void = { [weak self] outcome in
             self?.clock.run {
@@ -620,17 +658,20 @@ final class RtcCallEngine: GraineRtcCall {
                         // A call that rang, and its answer brought no grant: one asked for on its own, for a later mint of it.
                         self.parts.direct?.warm(baseUrl: base, body: body, tokens: self.request.clientTokens)
                     }
+                } else if afresh {
+                    return
                 }
-                self.minted(outcome, at: nil)
+                self.answered(awaited, outcome, at: nil)
             }
         }
-        guard let tokens = request.clientTokens else { return minting.mint(url, body: body, done: answered) }
+        let send: (Data, @escaping (RtcMintOutcome) -> Void) -> Void = { json, answer in
+            if afresh { minting.mintAfresh(url, body: json, done: answer) } else { minting.mint(url, body: json, done: answer) }
+        }
+        guard let tokens = request.clientTokens else { return send(body, answered) }
         tokens.send(body, refreshable: { (outcome: RtcMintOutcome) in
             guard case let .refused(_, code, _) = outcome else { return false }
             return GraineRtcTokens.refreshable(code)
-        }, send: { json, answer in
-            minting.mint(url, body: json, done: answer)
-        }, done: answered)
+        }, send: send, done: answered)
     }
 
     private func minted(_ outcome: RtcMintOutcome, at place: String?, reported: Bool = false) {
@@ -1490,6 +1531,8 @@ final class RtcCallEngine: GraineRtcCall {
 
     private func release(sendBye: Bool) {
         phase = .ended
+        _ = awaitedMint?.take()
+        againTimer?.cancel()
         routeUnwatch?()
         routeUnwatch = nil
         for timer in [budgetTimer, heardTimer, answerTimer, answerClock, registerTimer, levelTimer, networkWaitTimer] { timer?.cancel() }
