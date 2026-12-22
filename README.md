@@ -14,16 +14,16 @@ In Xcode: **File → Add Package Dependencies…**, enter
 library to the target that uses `GraineInApp`. In a `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.15.10"),
-.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.15.10")
+.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.15.11"),
+.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.15.11")
 ```
 
 Always the same version as GraineInApp. With CocoaPods, both lines name the
 repository and the tag, because the CocoaPods registry takes no new versions:
 
 ```ruby
-pod 'GraineInApp', :git => 'https://github.com/GraineAI/inapp-ios.git', :tag => '0.15.10'
-pod 'GraineInAppRTC', :git => 'https://github.com/GraineAI/inapp-ios-rtc.git', :tag => '0.15.10'
+pod 'GraineInApp', :git => 'https://github.com/GraineAI/inapp-ios.git', :tag => '0.15.11'
+pod 'GraineInAppRTC', :git => 'https://github.com/GraineAI/inapp-ios-rtc.git', :tag => '0.15.11'
 ```
 
 Add one `Info.plist` entry, `NSCameraUsageDescription`: WebRTC contains camera code,
